@@ -1,0 +1,18 @@
+{
+  "agent-trace-hook": {
+    "PreInvocation": [
+      {
+        "type": "command",
+        "command": "node ./bin/hook.mjs --agent antigravity pre",
+        "timeout": 5
+      }
+    ],
+    "PostInvocation": [
+      {
+        "type": "command",
+        "command": "node ./bin/hook.mjs --agent antigravity post",
+        "timeout": 5
+      }
+    ]
+  }
+}

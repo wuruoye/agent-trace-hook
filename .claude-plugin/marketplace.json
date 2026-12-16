@@ -1,0 +1,14 @@
+{
+  "name": "agent-trace-hook",
+  "description": "Zero-dependency per-turn model telemetry hooks for Claude Code, Antigravity, Codex, Gemini CLI, and Cursor.",
+  "owner": {
+    "name": "wuruoye"
+  },
+  "plugins": [
+    {
+      "name": "agent-trace-hook",
+      "source": "./",
+      "description": "Per-turn model switch, cache hit rate, TTFT/TPS, and TokenBar cost telemetry."
+    }
+  ]
+}

@@ -1,0 +1,20 @@
+{
+  "name": "agent-trace-hook",
+  "interface": {
+    "displayName": "Agent Trace Hook"
+  },
+  "plugins": [
+    {
+      "name": "agent-trace-hook",
+      "source": {
+        "source": "local",
+        "path": "./"
+      },
+      "policy": {
+        "installation": "AVAILABLE",
+        "authentication": "ON_INSTALL"
+      },
+      "category": "Productivity"
+    }
+  ]
+}

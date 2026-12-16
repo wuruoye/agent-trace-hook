@@ -1,0 +1,40 @@
+{
+  "hooks": {
+    "BeforeModel": [
+      {
+        "matcher": "*",
+        "hooks": [
+          {
+            "name": "agent-trace-hook",
+            "type": "command",
+            "command": "node \"${AGENT_TRACE_HOOK_ROOT}/bin/hook.mjs\" --agent gemini"
+          }
+        ]
+      }
+    ],
+    "AfterModel": [
+      {
+        "matcher": "*",
+        "hooks": [
+          {
+            "name": "agent-trace-hook",
+            "type": "command",
+            "command": "node \"${AGENT_TRACE_HOOK_ROOT}/bin/hook.mjs\" --agent gemini"
+          }
+        ]
+      }
+    ],
+    "AfterAgent": [
+      {
+        "matcher": "*",
+        "hooks": [
+          {
+            "name": "agent-trace-hook",
+            "type": "command",
+            "command": "node \"${AGENT_TRACE_HOOK_ROOT}/bin/hook.mjs\" --agent gemini"
+          }
+        ]
+      }
+    ]
+  }
+}

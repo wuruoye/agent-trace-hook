@@ -1,0 +1,20 @@
+{
+  "version": 1,
+  "hooks": {
+    "beforeSubmitPrompt": [
+      {
+        "command": "node \"${AGENT_TRACE_HOOK_ROOT}/bin/hook.mjs\" --agent cursor"
+      }
+    ],
+    "preToolUse": [
+      {
+        "command": "node \"${AGENT_TRACE_HOOK_ROOT}/bin/hook.mjs\" --agent cursor"
+      }
+    ],
+    "stop": [
+      {
+        "command": "node \"${AGENT_TRACE_HOOK_ROOT}/bin/hook.mjs\" --agent cursor"
+      }
+    ]
+  }
+}

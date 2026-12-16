@@ -1,0 +1,32 @@
+{
+  "name": "agent-trace-hook",
+  "version": "1.0.0",
+  "description": "Zero-dependency per-turn model switch, cache hit rate, TTFT/TPS, weekly quota, and TokenBar cost telemetry hooks for Antigravity, Codex, Claude Code, Gemini CLI, and Cursor.",
+  "type": "module",
+  "license": "MIT",
+  "author": "wuruoye",
+  "engines": {
+    "node": ">=22.13.0"
+  },
+  "bin": {
+    "agent-trace-hook": "./bin/cli.mjs"
+  },
+  "scripts": {
+    "test": "node ./bin/cli.mjs test",
+    "doctor": "node ./bin/cli.mjs doctor"
+  },
+  "repository": {
+    "type": "git",
+    "url": "https://github.com/wuruoye/agent-trace-hook.git"
+  },
+  "keywords": [
+    "antigravity",
+    "codex",
+    "claude-code",
+    "gemini-cli",
+    "cursor",
+    "hooks",
+    "telemetry",
+    "tokenbar"
+  ]
+}

@@ -1,0 +1,9 @@
+{
+  "name": "agent-trace-hook",
+  "version": "1.0.0",
+  "description": "Zero-context per-turn model switch, cache hit rate, TTFT/TPS, and TokenBar cost telemetry hooks.",
+  "author": {
+    "name": "wuruoye"
+  },
+  "hooks": "./hooks/claude.json"
+}

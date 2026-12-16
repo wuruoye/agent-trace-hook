@@ -1,0 +1,9 @@
+{
+  "name": "agent-trace-hook",
+  "displayName": "Agent Trace Hook",
+  "version": "1.0.0",
+  "description": "Per-turn model switch, cache hit rate, TTFT/TPS, weekly quota, and TokenBar cost telemetry injected inline with zero context tokens.",
+  "author": {
+    "name": "wuruoye"
+  }
+}
