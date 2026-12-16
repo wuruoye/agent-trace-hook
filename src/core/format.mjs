@@ -212,7 +212,14 @@ export function escapeMarkdownDollars(text) {
   return String(text || "").replace(/\$/g, "\\$");
 }
 
-export function formatUserMarkdown(lines, styleName = "plain") {
+export function escapeHtml(text) {
+  return String(text || "")
+    .replace(/&/g, "&amp;")
+    .replace(/</g, "&lt;")
+    .replace(/>/g, "&gt;");
+}
+
+export function formatUserMarkdown(lines, styleName = "muted") {
   const list = (Array.isArray(lines) ? lines : [lines]).filter(Boolean);
   switch (styleName) {
     case "code_quote":
@@ -224,7 +231,14 @@ export function formatUserMarkdown(lines, styleName = "plain") {
     case "note":
       return `> [!NOTE]\n${list.map((l) => `> ${escapeMarkdownDollars(l)}`).join("  \n")}`;
     case "plain":
-    default:
       return list.map(escapeMarkdownDollars).join("  \n");
+    case "muted":
+    default:
+      return list
+        .map(
+          (l) =>
+            `<div class="text-muted-foreground"><span style="color: var(--muted-foreground);">${escapeHtml(l)}</span></div>`
+        )
+        .join("\n");
   }
 }

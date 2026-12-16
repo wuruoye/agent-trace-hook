@@ -399,7 +399,7 @@ export function loadPricingCatalog() {
 
   const customModels = {};
   const weeklyQuotaUsd = { ...DEFAULT_WEEKLY_QUOTA_USD };
-  let style = "plain";
+  let style = "muted";
   const configCandidates = [path.join(getStateDir(), "config.json"), path.join(getStateDir(), "pricing.json")];
   for (const cfgFile of configCandidates) {
     if (!fs.existsSync(cfgFile)) continue;

@@ -651,10 +651,10 @@ function aggregateTurnModels(segments, childGroups, weeklyQuotaUsd) {
   return [...mains, ...childGroups];
 }
 
-export function emitAntigravityBanners(lines, style = "plain") {
+export function emitAntigravityBanners(lines, style = "muted") {
   const list = (Array.isArray(lines) ? lines : [lines]).filter(Boolean);
   if (list.length === 0) return {};
-  const resolvedStyle = String(process.env.AGENT_TRACE_STYLE || process.env.ORCH_TRACE_STYLE || style || "plain")
+  const resolvedStyle = String(process.env.AGENT_TRACE_STYLE || process.env.ORCH_TRACE_STYLE || style || "muted")
     .trim()
     .toLowerCase();
   if (resolvedStyle === "error") {

@@ -21,13 +21,13 @@
 - **单模型回合**：合并展示输出模型、总费用、周额度、步数、首字、TPS 与缓存命中率，不重复打印费用。
 - **子代理与 Swarm**：普通子代理（`invoke_subagent` / `run_workflow` / Codex 子线程 / Claude `isSidechain`）标为 `[子]`，Antigravity 原生 `/swarm` 成员标为 `[swarm]`。
 - **插话与异步唤醒**：中途引导插话合并为 `#3~#4(插话)`，后台子代理或 Swarm 异步唤醒主会话标为 `#19+`（增量水位线游标，不重算也不漏算）。
-- **零模型干扰**：Antigravity 使用 `systemMessage: ""` + `metadata.user_markdown`（无 `Error` 前缀、无代码框、对模型 0 Token 不可见），Codex / Claude Code / Gemini CLI / Cursor 使用各自官方的 `{ systemMessage }` 用户侧提示字段（不写入模型上下文、不阻断工具、不触发自动续跑）。
+- **零模型干扰**：Antigravity 默认使用 `systemMessage: ""` + `metadata.user_markdown`（`text-muted-foreground` 同款灰色行样式，无 `Error` 前缀、无代码框、对模型 0 Token 不可见），Codex / Claude Code / Gemini CLI / Cursor 使用各自官方的 `{ systemMessage }` 用户侧提示字段（不写入模型上下文、不阻断工具、不触发自动续跑）。
 
 ## 支持矩阵
 
 | Agent 平台 | Hook 事件 | 输出通道 | 特性 |
 | --- | --- | --- | --- |
-| **Antigravity** | `PreInvocation`、`PostInvocation` | `systemMessage.metadata.user_markdown`（默认纯文本，无 `Error` 前缀） | SQLite `StepMetadata` 精准首字/TPS、`swarm/members.json` + `conversation_summaries.db` 递归子代理、`#N+` 异步唤醒游标 |
+| **Antigravity** | `PreInvocation`、`PostInvocation` | `systemMessage.metadata.user_markdown`（默认 `text-muted-foreground` 灰色行，无 `Error` 前缀） | SQLite `StepMetadata` 精准首字/TPS、`swarm/members.json` + `conversation_summaries.db` 递归子代理、`#N+` 异步唤醒游标 |
 | **Codex** | `PreModelRequest`、`PostModelRequest`、`PreToolUse`、`Stop` | `{ systemMessage }` | WAL 状态库按 `(thread, turn, request, attempt)` 去重、rollout JSONL 首字与插话计数、子线程 `[子]` 归属 |
 | **Claude Code** | `PreToolUse`、`SubagentStop`、`Stop` | `{ systemMessage }` | 兼容 `usage.iterations`、`ephemeral_5m` / `ephemeral_1h` 缓存写入计价、流式 `msg_id` 去重、`isSidechain` 与 `subagents/` 聚合 |
 | **Gemini CLI** | `BeforeModel`、`AfterModel`、`AfterAgent` | `{ systemMessage }` | `usageMetadata`（含 thinking tokens）采样与回合汇总 |
@@ -74,7 +74,7 @@ node ./bin/cli.mjs uninstall --all
 
 ```json
 {
-  "style": "plain",
+  "style": "muted",
   "weeklyQuotaUsd": {
     "neon": 2400,
     "carbon": 800,
@@ -83,7 +83,7 @@ node ./bin/cli.mjs uninstall --all
 }
 ```
 
-- `style`（仅 Antigravity 生效）：默认 `"plain"`（无 `Error` 前缀的纯文本行），可选 `"muted_quote"`、`"code_quote"`、`"code"`、`"note"`、`"error"`，亦可用环境变量 `AGENT_TRACE_STYLE` 临时覆盖。
+- `style`（仅 Antigravity 生效）：默认 `"muted"`（与系统步骤行同色号的 `--muted-foreground` 灰色纯文本行，无 `Error` 前缀、无代码框），可选 `"plain"`（正文色纯文本）、`"muted_quote"`、`"code_quote"`、`"code"`、`"note"`、`"error"`，亦可用环境变量 `AGENT_TRACE_STYLE` 临时覆盖。
 - 环境变量 `AGENT_TRACE_WEEKLY_USD` / `CODEX_TRACE_WEEKLY_USD` 可为未单独配置基准的模型提供默认周额度美元值。
 
 ## 隐私与安全

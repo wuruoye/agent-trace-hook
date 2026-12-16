@@ -4,7 +4,7 @@ import fs from "node:fs";
 import os from "node:os";
 import path from "node:path";
 import { fileURLToPath } from "node:url";
-import { handleAntigravityEvent } from "../src/adapters/antigravity.mjs";
+import { emitAntigravityBanners, handleAntigravityEvent } from "../src/adapters/antigravity.mjs";
 import { handleClaudeEvent } from "../src/adapters/claude.mjs";
 import { handleCodexEvent } from "../src/adapters/codex.mjs";
 import { handleCursorEvent } from "../src/adapters/cursor.mjs";
@@ -122,7 +122,7 @@ async function testPricingAndFormat() {
   resetPricingCache();
 
   const catalog = loadPricingCatalog();
-  assert.equal(catalog.style, "plain");
+  assert.equal(catalog.style, "muted");
   assert.equal(catalog.weeklyQuotaUsd.neon, 2400);
   assert.equal(catalog.weeklyQuotaUsd.carbon, 800);
 
@@ -213,6 +213,23 @@ async function testPricingAndFormat() {
   assert.ok(!md.startsWith("Error"), "plain mode must not contain Error prefix");
   assert.ok(md.includes("\\$0.56"), "plain mode must escape $ for KaTeX safety");
 
+  // Direct emitAntigravityBanners & formatUserMarkdown checks for muted / plain
+  const sampleLine = "📊 #19 输出 Carbon(H) · 共<$0.001/周<0.01‰";
+  const expectedMutedHtml =
+    '<div class="text-muted-foreground"><span style="color: var(--muted-foreground);">📊 #19 输出 Carbon(H) · 共&lt;$0.001/周&lt;0.01‰</span></div>';
+  assert.equal(formatUserMarkdown([sampleLine], "muted"), expectedMutedHtml);
+
+  const mutedOut = emitAntigravityBanners([sampleLine], "muted");
+  assert.equal(mutedOut.injectSteps.length, 1);
+  assert.equal(mutedOut.injectSteps[0].errorMessage, undefined);
+  assert.equal(mutedOut.injectSteps[0].systemMessage.systemMessage, "");
+  assert.equal(mutedOut.injectSteps[0].systemMessage.metadata.user_markdown, expectedMutedHtml);
+  assert.ok(!mutedOut.injectSteps[0].systemMessage.metadata.user_markdown.includes("\\$"));
+  assert.ok(!mutedOut.injectSteps[0].systemMessage.metadata.user_markdown.includes("`"));
+
+  const plainOut = emitAntigravityBanners(["📊 #19 输出 Carbon(H) · 共$0.22/周0.28‰"], "plain");
+  assert.equal(plainOut.injectSteps[0].systemMessage.metadata.user_markdown, "📊 #19 输出 Carbon(H) · 共\\$0.22/周0.28‰");
+
   // Switch banner format
   const sw = buildSwitchBanner({ startTurnNumber: 19, endTurnNumber: 19 }, m1, "Neon(H)");
   assert.equal(sw, "⚡ #19 切换 Carbon(H) → Neon(H) ｜ 上阶段 1步 · 缓96.7% · $0.22/周0.28‰");
@@ -294,7 +311,7 @@ async function testAntigravityAdapter() {
   );
   assert.deepEqual(out, {});
 
-  // PreInvocation #2 switches to Neon => MUST emit plain user_markdown switch banner (NO errorMessage!)
+  // PreInvocation #2 switches to Neon => MUST emit muted user_markdown switch banner (NO errorMessage!)
   out = await handleAntigravityEvent(
     { conversationId: cid, modelName: "gemini-4-neon-high", transcriptPath: mainTranscript, hookEventName: "PreInvocation" },
     "pre"
@@ -303,7 +320,10 @@ async function testAntigravityAdapter() {
   assert.equal(switchStep?.errorMessage, undefined);
   assert.equal(switchStep?.systemMessage?.systemMessage, "");
   const switchMd = switchStep?.systemMessage?.metadata?.user_markdown || "";
+  assert.ok(switchMd.includes('class="text-muted-foreground"'), `missing muted class: ${switchMd}`);
+  assert.ok(switchMd.includes("var(--muted-foreground)"), `missing muted color var: ${switchMd}`);
   assert.ok(switchMd.includes("⚡ #1 切换 Carbon(H) → Neon(H)"), `unexpected switch banner: ${switchMd}`);
+  assert.ok(!switchMd.includes("\\$"), `HTML muted block must not escape $: ${switchMd}`);
   assert.ok(!switchMd.includes("`"), "switch banner must not have backticks");
 
   // Swarm worker has one historical step BEFORE t0 (must be filtered out) and one current step AFTER t0
@@ -374,17 +394,20 @@ async function testAntigravityAdapter() {
     { conversationId: cid, modelName: "gemini-4-neon-high", transcriptPath: mainTranscript, hookEventName: "PostInvocation" },
     "post"
   );
-  const sumStep = out.injectSteps?.[0];
+  assert.equal(out.injectSteps?.length, 1);
+  const sumStep = out.injectSteps[0];
   assert.equal(sumStep?.errorMessage, undefined);
   assert.equal(sumStep?.systemMessage?.systemMessage, "");
-  const sumMd = sumStep?.systemMessage?.metadata?.user_markdown || "";
-  assert.ok(sumMd.includes("📊 #1 输出 Neon(H)"), `missing turn header: ${sumMd}`);
-  assert.ok(sumMd.includes("Carbon(H) 1步 首2.0s 250t/s"), `missing Carbon chip with TTFT/TPS: ${sumMd}`);
-  assert.ok(sumMd.includes("Neon(H) 1步 首2.0s 214t/s"), `missing Neon chip with TTFT/TPS: ${sumMd}`);
-  assert.ok(sumMd.includes("Neon(H)[swarm] 1步"), `missing swarm worker chip: ${sumMd}`);
-  assert.ok(sumMd.includes("3.8Flash[子] 1步"), `missing subagent chip: ${sumMd}`);
-  assert.ok(!sumMd.includes("Hydrogen"), `historical pre-turn swarm step should be filtered out: ${sumMd}`);
-  assert.ok(!sumMd.includes("`"), "summary must not use code backticks");
+  const sumText = sumStep?.systemMessage?.metadata?.user_markdown || "";
+  assert.ok(sumText.includes('class="text-muted-foreground"'), `missing muted class: ${sumText}`);
+  assert.ok(sumText.includes("var(--muted-foreground)"), `missing muted color var: ${sumText}`);
+  assert.ok(sumText.includes("📊 #1 输出 Neon(H)"), `missing turn header: ${sumText}`);
+  assert.ok(sumText.includes("Carbon(H) 1步 首2.0s 250t/s"), `missing Carbon chip with TTFT/TPS: ${sumText}`);
+  assert.ok(sumText.includes("Neon(H) 1步 首2.0s 214t/s"), `missing Neon chip with TTFT/TPS: ${sumText}`);
+  assert.ok(sumText.includes("Neon(H)[swarm] 1步"), `missing swarm worker chip: ${sumText}`);
+  assert.ok(sumText.includes("3.8Flash[子] 1步"), `missing subagent chip: ${sumText}`);
+  assert.ok(!sumText.includes("Hydrogen"), `historical pre-turn swarm step should be filtered out: ${sumText}`);
+  assert.ok(!sumText.includes("`"), "summary must not use code backticks");
 
   // 3) Async wakeup continuation (#1+) without a new USER_EXPLICIT input
   out = await handleAntigravityEvent(
@@ -410,9 +433,9 @@ async function testAntigravityAdapter() {
     { conversationId: cid, modelName: "gemini-4-neon-high", transcriptPath: mainTranscript, hookEventName: "PostInvocation" },
     "post"
   );
-  const asyncMd = out.injectSteps?.[0]?.systemMessage?.metadata?.user_markdown || "";
-  assert.ok(asyncMd.includes("📊 #1+ 输出 Neon(H)"), `expected async continuation #1+, got: ${asyncMd}`);
-  assert.ok(!asyncMd.includes("[swarm]"), "swarm steps already counted in #1 must not double-count in #1+");
+  const asyncText = out.injectSteps?.[0]?.systemMessage?.metadata?.user_markdown || "";
+  assert.ok(asyncText.includes("📊 #1+ 输出 Neon(H)"), `expected async continuation #1+, got: ${asyncText}`);
+  assert.ok(!asyncText.includes("[swarm]"), "swarm steps already counted in #1 must not double-count in #1+");
 
   // 4) Steered turn (#2~#3(插话))
   appendJsonl(mainTranscript, [
@@ -441,8 +464,8 @@ async function testAntigravityAdapter() {
     { conversationId: cid, modelName: "gemini-4-carbon-high", transcriptPath: mainTranscript, hookEventName: "PostInvocation" },
     "post"
   );
-  const steerMd = out.injectSteps?.[0]?.systemMessage?.metadata?.user_markdown || "";
-  assert.ok(steerMd.includes("📊 #2~#3(插话) 输出 Carbon(H)"), `expected steered tag, got: ${steerMd}`);
+  const steerText = out.injectSteps?.[0]?.systemMessage?.metadata?.user_markdown || "";
+  assert.ok(steerText.includes("📊 #2~#3(插话) 输出 Carbon(H)"), `expected steered tag, got: ${steerText}`);
 
   // 5) Headless CLI skip
   const cliOut = await handleAntigravityEvent(
