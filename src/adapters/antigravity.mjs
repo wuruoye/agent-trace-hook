@@ -264,9 +264,11 @@ function readCurrentTurnTranscript(rawTranscriptPath, fallbackModelsByStep = {},
       turnNumber: 1,
       isAsyncContinuation: false,
       userStepIndex: -1,
+      anchorStepIndex: -1,
       turnStartMs: 0,
       maxStepIndex: -1,
       steps: [],
+      rawSlice: [],
     };
   }
   let { lines, isPartial } = readTailLines(filePath);
@@ -290,6 +292,7 @@ function readCurrentTurnTranscript(rawTranscriptPath, fallbackModelsByStep = {},
   }
 
   let firstUserPos = lastUserPos;
+  let anchorPos = lastUserPos;
   let startTurnNumber = totalTurns;
   const endTurnNumber = totalTurns;
   let isAsyncContinuation = false;
@@ -298,16 +301,19 @@ function readCurrentTurnTranscript(rawTranscriptPath, fallbackModelsByStep = {},
 
   if (unsettledUsers.length > 0) {
     firstUserPos = unsettledUsers[0];
+    anchorPos = firstUserPos;
     startTurnNumber = Math.max(1, totalTurns - unsettledUsers.length + 1);
     const userRow = rows[firstUserPos];
     turnStartMs = userRow?.created_at ? Date.parse(userRow.created_at) || 0 : 0;
     slice = rows.slice(firstUserPos + 1);
   } else if (settledPos >= 0) {
     isAsyncContinuation = true;
+    anchorPos = settledPos;
     slice = rows.slice(settledPos + 1);
     const wakeRow = slice[0] || rows[settledPos];
     turnStartMs = wakeRow?.created_at ? Date.parse(wakeRow.created_at) || 0 : 0;
   } else if (firstUserPos >= 0) {
+    anchorPos = firstUserPos;
     const userRow = rows[firstUserPos];
     turnStartMs = userRow?.created_at ? Date.parse(userRow.created_at) || 0 : 0;
     slice = rows.slice(firstUserPos + 1);
@@ -315,6 +321,7 @@ function readCurrentTurnTranscript(rawTranscriptPath, fallbackModelsByStep = {},
 
   const userRow = firstUserPos >= 0 ? rows[firstUserPos] : null;
   const userStepIndex = typeof userRow?.step_index === "number" ? userRow.step_index : -1;
+  const anchorStepIndex = anchorPos >= 0 && typeof rows[anchorPos]?.step_index === "number" ? rows[anchorPos].step_index : -1;
   const steps = [];
   for (const r of slice) {
     if (r?.type !== "PLANNER_RESPONSE" || r?.source !== "MODEL") continue;
@@ -344,9 +351,11 @@ function readCurrentTurnTranscript(rawTranscriptPath, fallbackModelsByStep = {},
     turnNumber: endTurnNumber,
     isAsyncContinuation,
     userStepIndex,
+    anchorStepIndex,
     turnStartMs,
     maxStepIndex,
     steps,
+    rawSlice: slice,
   };
 }
 
@@ -736,6 +745,180 @@ function waitForFlushedTurn(event, state) {
   return turn;
 }
 
+function isDaemonPayload(text) {
+  return /"IsDaemon"\s*:\s*(?:true|"true"|1)/i.test(String(text || ""));
+}
+
+function hasActiveSwarmWorkers(brainDir, cid) {
+  const membersFile = path.join(brainDir, cid, ".system_generated", "swarm", "members.json");
+  const parsed = readJsonSafe(membersFile, null);
+  if (!parsed?.members) return false;
+  for (const member of Object.values(parsed.members)) {
+    const mcid = String(member?.conversation_id || "").trim();
+    if (!mcid || mcid === cid || member?.role === "coordinator") continue;
+    if (member?.killed) continue;
+    if (member?.wake_mode === "working" || member?.state === "working") return true;
+  }
+  return false;
+}
+
+function hasActiveSubagentsInSummariesDb(cid, transcriptPath, swarmIds) {
+  const DatabaseSync = getDatabaseSync();
+  if (!DatabaseSync) return false;
+  const dbPath = resolveSummariesDbPath(transcriptPath);
+  if (!fs.existsSync(dbPath)) return false;
+  let db = null;
+  try {
+    db = new DatabaseSync(dbPath, { readOnly: true });
+    const row = db
+      .prepare(
+        `WITH RECURSIVE tree(id, agent_name, status, not_fully_idle, killed, depth) AS (
+           SELECT value, '', '', 0, 0, 0 FROM json_each(?)
+           UNION ALL
+           SELECT cs.conversation_id,
+                  COALESCE(cs.agent_name, ''),
+                  COALESCE(cs.status, ''),
+                  COALESCE(cs.not_fully_idle, 0),
+                  COALESCE(cs.killed, 0),
+                  tree.depth + 1
+           FROM conversation_summaries cs
+           JOIN tree ON cs.parent_conversation_id = tree.id
+           WHERE tree.depth < 6
+         )
+         SELECT id FROM tree
+         WHERE depth > 0
+           AND id != ?
+           AND killed = 0
+           AND lower(agent_name) != 'monitor'
+           AND (status = 'CASCADE_RUN_STATUS_RUNNING' OR not_fully_idle = 1)
+         LIMIT 1`
+      )
+      .get(JSON.stringify([cid, ...swarmIds]), cid);
+    return Boolean(row?.id);
+  } catch {
+    return false;
+  } finally {
+    try {
+      db?.close();
+    } catch {
+      // ignore close error
+    }
+  }
+}
+
+function hasActiveBackgroundTasksInTranscript(rawSlice) {
+  const activeTasks = new Map();
+  let lastCallDaemon = false;
+  let lastTimerCondition = "";
+
+  for (const r of rawSlice || []) {
+    if (!r || typeof r !== "object") continue;
+    if (r.type === "PLANNER_RESPONSE" && Array.isArray(r.tool_calls)) {
+      lastCallDaemon = false;
+      lastTimerCondition = "";
+      for (const tc of r.tool_calls) {
+        if (!tc || typeof tc !== "object") continue;
+        const argsStr = JSON.stringify(tc.args || {});
+        if (isDaemonPayload(argsStr)) lastCallDaemon = true;
+        if (tc.name === "schedule" && tc.args?.TimerCondition) {
+          lastTimerCondition = String(tc.args.TimerCondition).replace(/^"+|"+$/g, "").trim();
+        }
+        if (tc.name === "manage_task" && /"Action"\s*:\s*"?\\?"kill\\?""?/i.test(argsStr)) {
+          const m = /([0-9a-f-]+\/task-\d+)/i.exec(argsStr);
+          if (m) activeTasks.delete(m[1]);
+        }
+      }
+      continue;
+    }
+
+    const content = String(r.content || "");
+    if (r.type === "GENERIC" && String(r.status || "").toUpperCase() === "RUNNING") {
+      const m = /Tool is running as a background task with task id:\s*([^\s]+)/.exec(content);
+      if (m && !lastCallDaemon) {
+        activeTasks.set(m[1], { timerCondition: lastTimerCondition });
+      }
+      continue;
+    }
+
+    if (r.type === "SYSTEM_MESSAGE") {
+      if (content.includes("All your background tasks have been stopped")) {
+        activeTasks.clear();
+        continue;
+      }
+      for (const m of content.matchAll(/Task id "([^"]+)" (?:finished|stopped|killed|canceled|cancelled)/gi)) {
+        activeTasks.delete(m[1]);
+      }
+      const sm = /sender=([^\s]+)/.exec(content);
+      if (sm && !content.includes("still running")) {
+        const sender = sm[1];
+        activeTasks.delete(sender);
+        for (const [tid, meta] of [...activeTasks.entries()]) {
+          if (meta.timerCondition === "any" || meta.timerCondition === sender) {
+            activeTasks.delete(tid);
+          }
+        }
+      }
+    }
+  }
+  return activeTasks.size > 0;
+}
+
+function hasActiveBackgroundTasks(cid, transcriptPath, turn, lastStepIndex) {
+  const DatabaseSync = getDatabaseSync();
+  const dbPath = resolveConversationDbPath(cid, transcriptPath);
+  const minIdx = typeof turn?.anchorStepIndex === "number" ? turn.anchorStepIndex : -1;
+  if (DatabaseSync && fs.existsSync(dbPath)) {
+    let db = null;
+    try {
+      db = new DatabaseSync(dbPath, { readOnly: true });
+      const toolCountRow = db
+        .prepare("SELECT COUNT(*) AS c FROM steps WHERE idx > ? AND idx < ? AND step_type NOT IN (14, 15, 101)")
+        .get(minIdx, lastStepIndex);
+      if (Number(toolCountRow?.c || 0) > 0) {
+        let rows = [];
+        try {
+          rows = db
+            .prepare(
+              "SELECT status, step_payload FROM steps WHERE idx > ? AND idx < ? AND step_type NOT IN (14, 15, 101) AND status IN (1, 2, 8, 9, 11)"
+            )
+            .all(minIdx, lastStepIndex);
+        } catch {
+          rows = db
+            .prepare(
+              "SELECT status FROM steps WHERE idx > ? AND idx < ? AND step_type NOT IN (14, 15, 101) AND status IN (1, 2, 8, 9, 11)"
+            )
+            .all(minIdx, lastStepIndex);
+        }
+        for (const row of rows) {
+          const payloadStr = row?.step_payload
+            ? Buffer.from(row.step_payload instanceof Uint8Array ? row.step_payload : Buffer.from(row.step_payload)).toString("utf8")
+            : "";
+          if (!isDaemonPayload(payloadStr)) return true;
+        }
+        return false;
+      }
+    } catch {
+      // fall back to transcript scan
+    } finally {
+      try {
+        db?.close();
+      } catch {
+        // ignore close error
+      }
+    }
+  }
+  return hasActiveBackgroundTasksInTranscript(turn?.rawSlice);
+}
+
+function hasPendingAsyncWork(cid, transcriptPath, turn, lastStepIndex) {
+  const brainDir = resolveBrainDir(transcriptPath);
+  if (hasActiveSwarmWorkers(brainDir, cid)) return true;
+  const swarmIds = readSwarmWorkerIds(brainDir, cid);
+  if (hasActiveSubagentsInSummariesDb(cid, transcriptPath, swarmIds)) return true;
+  if (hasActiveBackgroundTasks(cid, transcriptPath, turn, lastStepIndex)) return true;
+  return false;
+}
+
 function readTurnTimingsWithRetry(cid, steps, transcriptPath) {
   const minStepIdx = steps.reduce((min, s) => (s.stepIndex >= 0 && s.stepIndex < min ? s.stepIndex : min), Infinity);
   const startIdx = Number.isFinite(minStepIdx) ? minStepIdx : 0;
@@ -769,6 +952,13 @@ function handlePostInvocation(event) {
   if (lastStep.toolNames.length > 0) return {};
   if (CANCELED_STATUSES.has(lastStep.status)) return {};
   if (state.lastSummaryStep === lastStep.stepIndex) return {};
+  if (hasPendingAsyncWork(cid, event.transcriptPath, turn, lastStep.stepIndex)) {
+    logLine("INFO", "agy_defer_pending_async", {
+      cid: cid.slice(0, 8),
+      stepIndex: lastStep.stepIndex,
+    });
+    return {};
+  }
 
   const timings = readTurnTimingsWithRetry(cid, turn.steps, event.transcriptPath);
   attachStepTimings(turn.steps, timings);

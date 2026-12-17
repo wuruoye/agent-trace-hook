@@ -83,17 +83,20 @@ function createFakeAgyDb(dbPath, rows) {
   fs.mkdirSync(path.dirname(dbPath), { recursive: true });
   const db = new DatabaseSync(dbPath);
   db.exec(`
-    CREATE TABLE steps (
+    CREATE TABLE IF NOT EXISTS steps (
       idx INTEGER PRIMARY KEY,
       step_type INTEGER,
       status INTEGER,
-      metadata BLOB
+      metadata BLOB,
+      step_payload BLOB
     );
   `);
-  const stmt = db.prepare("INSERT INTO steps VALUES (?,?,?,?)");
+  const stmt = db.prepare("INSERT OR REPLACE INTO steps VALUES (?,?,?,?,?)");
   for (const r of rows) {
-    const blob = encodeProtoStepMeta(r.createdMs, r.firstTokenMs, r.completedMs);
-    stmt.run(r.stepIndex, r.stepType ?? 15, r.status ?? 3, blob);
+    const blob =
+      r.createdMs !== undefined ? encodeProtoStepMeta(r.createdMs, r.firstTokenMs ?? r.createdMs, r.completedMs ?? r.createdMs) : null;
+    const payload = r.payload !== undefined && r.payload !== null ? Buffer.from(String(r.payload), "utf8") : null;
+    stmt.run(r.stepIndex, r.stepType ?? 15, r.status ?? 3, blob, payload);
   }
   db.close();
 }
@@ -103,14 +106,28 @@ function createFakeSummariesDb(dbPath, edges) {
   fs.mkdirSync(path.dirname(dbPath), { recursive: true });
   const db = new DatabaseSync(dbPath);
   db.exec(`
-    CREATE TABLE conversation_summaries (
+    CREATE TABLE IF NOT EXISTS conversation_summaries (
       conversation_id TEXT PRIMARY KEY,
-      parent_conversation_id TEXT
+      parent_conversation_id TEXT,
+      agent_name TEXT DEFAULT '',
+      status TEXT DEFAULT 'CASCADE_RUN_STATUS_IDLE',
+      not_fully_idle INTEGER DEFAULT 0,
+      killed INTEGER DEFAULT 0
     );
   `);
-  const stmt = db.prepare("INSERT INTO conversation_summaries VALUES (?,?)");
-  for (const [child, parent] of edges) {
-    stmt.run(child, parent);
+  const stmt = db.prepare("INSERT OR REPLACE INTO conversation_summaries VALUES (?,?,?,?,?,?)");
+  for (const item of edges) {
+    if (Array.isArray(item)) {
+      const [child, parent, opts = {}] = item;
+      stmt.run(
+        child,
+        parent,
+        opts.agentName ?? "",
+        opts.status ?? "CASCADE_RUN_STATUS_IDLE",
+        opts.notFullyIdle ?? 0,
+        opts.killed ?? 0
+      );
+    }
   }
   db.close();
 }
@@ -873,8 +890,253 @@ function testCliAndSubprocess() {
   fs.rmSync(fakeHome, { recursive: true, force: true });
 }
 
+async function testAntigravityPendingAsyncSuppression() {
+  const root = makeTmpDir("ath-agy-async-");
+  const stateDir = path.join(root, "state");
+  const agyRoot = path.join(root, "antigravity");
+  process.env.AGENT_TRACE_STATE_DIR = stateDir;
+  process.env.AGENT_TRACE_TOKENBAR_PRICING = path.join(stateDir, "none.json");
+  resetPricingCache();
+
+  const t0 = Date.now() - 20000;
+
+  // Case A: Background run_command + schedule polling pauses MUST NOT emit premature summaries
+  const cidA = "aaaaaaaa-aaaa-aaaa-aaaa-aaaaaaaaaaaa";
+  const txA = path.join(agyRoot, "brain", cidA, ".system_generated", "logs", "transcript.jsonl");
+  const dbA = path.join(agyRoot, "conversations", `${cidA}.db`);
+  writeJsonl(txA, [
+    { step_index: 1, type: "USER_INPUT", source: "USER_EXPLICIT", status: "DONE", created_at: new Date(t0).toISOString() },
+    {
+      step_index: 2,
+      type: "PLANNER_RESPONSE",
+      source: "MODEL",
+      status: "DONE",
+      created_at: new Date(t0 + 1000).toISOString(),
+      model: "gemini-4-neon-high",
+      input_tokens: 4000,
+      cache_read_tokens: 96000,
+      output_tokens: 300,
+      tool_calls: [{ name: "run_command", args: { CommandLine: '"sleep 30"' } }],
+    },
+    {
+      step_index: 3,
+      type: "GENERIC",
+      source: "MODEL",
+      status: "RUNNING",
+      created_at: new Date(t0 + 2000).toISOString(),
+      content: `Tool is running as a background task with task id: ${cidA}/task-3`,
+    },
+  ]);
+  createFakeAgyDb(dbA, [
+    { stepIndex: 2, stepType: 15, status: 3, createdMs: t0 + 500, firstTokenMs: t0 + 800, completedMs: t0 + 1000 },
+    { stepIndex: 3, stepType: 132, status: 2, payload: '{"CommandLine":"sleep 30"}' },
+  ]);
+
+  // Interim wait status ("查询仍在运行...") while task-3 is RUNNING (status=2)
+  await handleAntigravityEvent(
+    { conversationId: cidA, modelName: "gemini-4-neon-high", transcriptPath: txA, hookEventName: "PreInvocation" },
+    "pre"
+  );
+  appendJsonl(txA, [
+    {
+      step_index: 4,
+      type: "PLANNER_RESPONSE",
+      source: "MODEL",
+      status: "DONE",
+      created_at: new Date(t0 + 3000).toISOString(),
+      model: "gemini-4-neon-high",
+      input_tokens: 2000,
+      cache_read_tokens: 98000,
+      output_tokens: 100,
+      tool_calls: [],
+    },
+  ]);
+  let out = await handleAntigravityEvent(
+    { conversationId: cidA, modelName: "gemini-4-neon-high", transcriptPath: txA, hookEventName: "PostInvocation" },
+    "post"
+  );
+  assert.deepEqual(out, {}, "interim pause while background task is RUNNING must be suppressed");
+
+  // Now task-3 finishes (status=3 DONE) and model delivers final answer at step 6
+  createFakeAgyDb(dbA, [{ stepIndex: 3, stepType: 132, status: 3, payload: '{"CommandLine":"sleep 30"}' }]);
+  appendJsonl(txA, [
+    {
+      step_index: 5,
+      type: "SYSTEM_MESSAGE",
+      source: "SYSTEM",
+      status: "DONE",
+      created_at: new Date(t0 + 5000).toISOString(),
+      content: `[Message] sender=${cidA}/task-3 Task id "${cidA}/task-3" finished with result: ok`,
+    },
+  ]);
+  await handleAntigravityEvent(
+    { conversationId: cidA, modelName: "gemini-4-neon-high", transcriptPath: txA, hookEventName: "PreInvocation" },
+    "pre"
+  );
+  appendJsonl(txA, [
+    {
+      step_index: 6,
+      type: "PLANNER_RESPONSE",
+      source: "MODEL",
+      status: "DONE",
+      created_at: new Date(t0 + 6000).toISOString(),
+      model: "gemini-4-neon-high",
+      input_tokens: 2000,
+      cache_read_tokens: 98000,
+      output_tokens: 400,
+      tool_calls: [],
+    },
+  ]);
+  out = await handleAntigravityEvent(
+    { conversationId: cidA, modelName: "gemini-4-neon-high", transcriptPath: txA, hookEventName: "PostInvocation" },
+    "post"
+  );
+  const mdA = out.injectSteps?.[0]?.systemMessage?.metadata?.user_markdown || "";
+  assert.ok(mdA.includes("📊 #1 输出 Neon(H)"), `final summary must remain #1 (not #1+): ${mdA}`);
+  assert.ok(mdA.includes("Neon(H) 3步"), `final summary must aggregate all 3 Neon steps across pause: ${mdA}`);
+
+  // Case B: IsDaemon: true background command MUST NOT suppress turn summary
+  const cidB = "bbbbbbbb-bbbb-bbbb-bbbb-bbbbbbbbbbbb";
+  const txB = path.join(agyRoot, "brain", cidB, ".system_generated", "logs", "transcript.jsonl");
+  const dbB = path.join(agyRoot, "conversations", `${cidB}.db`);
+  writeJsonl(txB, [
+    { step_index: 1, type: "USER_INPUT", source: "USER_EXPLICIT", status: "DONE", created_at: new Date(t0).toISOString() },
+    {
+      step_index: 2,
+      type: "PLANNER_RESPONSE",
+      source: "MODEL",
+      status: "DONE",
+      created_at: new Date(t0 + 1000).toISOString(),
+      model: "gemini-4-neon-high",
+      input_tokens: 3000,
+      cache_read_tokens: 97000,
+      output_tokens: 200,
+      tool_calls: [{ name: "run_command", args: { CommandLine: '"npm run dev"', IsDaemon: true } }],
+    },
+    {
+      step_index: 3,
+      type: "GENERIC",
+      source: "MODEL",
+      status: "RUNNING",
+      created_at: new Date(t0 + 2000).toISOString(),
+      content: `Tool is running as a background task with task id: ${cidB}/task-3`,
+    },
+  ]);
+  createFakeAgyDb(dbB, [
+    { stepIndex: 2, stepType: 15, status: 3, createdMs: t0 + 500, firstTokenMs: t0 + 800, completedMs: t0 + 1000 },
+    { stepIndex: 3, stepType: 132, status: 2, payload: '{"CommandLine":"npm run dev","IsDaemon":true}' },
+  ]);
+  await handleAntigravityEvent(
+    { conversationId: cidB, modelName: "gemini-4-neon-high", transcriptPath: txB, hookEventName: "PreInvocation" },
+    "pre"
+  );
+  appendJsonl(txB, [
+    {
+      step_index: 4,
+      type: "PLANNER_RESPONSE",
+      source: "MODEL",
+      status: "DONE",
+      created_at: new Date(t0 + 3000).toISOString(),
+      model: "gemini-4-neon-high",
+      input_tokens: 1000,
+      cache_read_tokens: 99000,
+      output_tokens: 250,
+      tool_calls: [],
+    },
+  ]);
+  out = await handleAntigravityEvent(
+    { conversationId: cidB, modelName: "gemini-4-neon-high", transcriptPath: txB, hookEventName: "PostInvocation" },
+    "post"
+  );
+  const mdB = out.injectSteps?.[0]?.systemMessage?.metadata?.user_markdown || "";
+  assert.ok(mdB.includes("📊 #1 输出 Neon(H)"), `IsDaemon:true must NOT suppress summary: ${mdB}`);
+
+  // Case C: Active /swarm worker (wake_mode="working") suppresses interim summary until idle
+  const cidC = "cccccccc-cccc-cccc-cccc-cccccccccccc";
+  const workerC = "dddddddd-dddd-dddd-dddd-dddddddddddd";
+  const txC = path.join(agyRoot, "brain", cidC, ".system_generated", "logs", "transcript.jsonl");
+  const membersC = path.join(agyRoot, "brain", cidC, ".system_generated", "swarm", "members.json");
+  fs.mkdirSync(path.dirname(membersC), { recursive: true });
+  fs.writeFileSync(
+    membersC,
+    JSON.stringify({
+      members: {
+        coordinator: { conversation_id: cidC, role: "coordinator", wake_mode: "mentions", killed: false },
+        "worker-1": { conversation_id: workerC, role: "worker", wake_mode: "working", killed: false },
+      },
+    }),
+    "utf8"
+  );
+  writeJsonl(txC, [
+    { step_index: 1, type: "USER_INPUT", source: "USER_EXPLICIT", status: "DONE", created_at: new Date(t0).toISOString() },
+  ]);
+  await handleAntigravityEvent(
+    { conversationId: cidC, modelName: "gemini-4-neon-high", transcriptPath: txC, hookEventName: "PreInvocation" },
+    "pre"
+  );
+  appendJsonl(txC, [
+    {
+      step_index: 2,
+      type: "PLANNER_RESPONSE",
+      source: "MODEL",
+      status: "DONE",
+      created_at: new Date(t0 + 2000).toISOString(),
+      model: "gemini-4-neon-high",
+      input_tokens: 2000,
+      cache_read_tokens: 98000,
+      output_tokens: 150,
+      tool_calls: [],
+    },
+  ]);
+  out = await handleAntigravityEvent(
+    { conversationId: cidC, modelName: "gemini-4-neon-high", transcriptPath: txC, hookEventName: "PostInvocation" },
+    "post"
+  );
+  assert.deepEqual(out, {}, "active swarm worker must suppress interim coordinator summary");
+
+  // Once worker finishes (wake_mode="mentions"), coordinator's final answer emits summary
+  fs.writeFileSync(
+    membersC,
+    JSON.stringify({
+      members: {
+        coordinator: { conversation_id: cidC, role: "coordinator", wake_mode: "mentions", killed: false },
+        "worker-1": { conversation_id: workerC, role: "worker", wake_mode: "mentions", killed: false },
+      },
+    }),
+    "utf8"
+  );
+  await handleAntigravityEvent(
+    { conversationId: cidC, modelName: "gemini-4-neon-high", transcriptPath: txC, hookEventName: "PreInvocation" },
+    "pre"
+  );
+  appendJsonl(txC, [
+    {
+      step_index: 3,
+      type: "PLANNER_RESPONSE",
+      source: "MODEL",
+      status: "DONE",
+      created_at: new Date(t0 + 5000).toISOString(),
+      model: "gemini-4-neon-high",
+      input_tokens: 2000,
+      cache_read_tokens: 98000,
+      output_tokens: 300,
+      tool_calls: [],
+    },
+  ]);
+  out = await handleAntigravityEvent(
+    { conversationId: cidC, modelName: "gemini-4-neon-high", transcriptPath: txC, hookEventName: "PostInvocation" },
+    "post"
+  );
+  const mdC = out.injectSteps?.[0]?.systemMessage?.metadata?.user_markdown || "";
+  assert.ok(mdC.includes("📊 #1 输出 Neon(H)"), `summary should emit once swarm worker is idle: ${mdC}`);
+  assert.ok(mdC.includes("Neon(H) 2步"), `summary should include both coordinator steps: ${mdC}`);
+
+  fs.rmSync(root, { recursive: true, force: true });
+}
+
 await testPricingAndFormat();
 await testAntigravityAdapter();
+await testAntigravityPendingAsyncSuppression();
 await testCodexAdapter();
 await testClaudeAdapter();
 await testGeminiAndCursorAdapters();
