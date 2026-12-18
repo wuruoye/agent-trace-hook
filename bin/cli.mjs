@@ -4,6 +4,7 @@ import fs from "node:fs";
 import os from "node:os";
 import path from "node:path";
 import { fileURLToPath } from "node:url";
+import { resolveAntigravityAccountQuota } from "../src/core/antigravity_quota.mjs";
 import { loadPricingCatalog } from "../src/core/pricing.mjs";
 import { ensureDir, getDatabaseSync, getStateDir, readJsonSafe, writeJsonAtomic } from "../src/core/runtime.mjs";
 
@@ -288,7 +289,7 @@ const UNINSTALLERS = {
   cursor: uninstallCursor,
 };
 
-function main() {
+async function main() {
   const [cmd = "help", ...args] = process.argv.slice(2);
   if (cmd === "install") {
     const agents = parseSelectedAgents(args);
@@ -302,6 +303,10 @@ function main() {
   }
   if (cmd === "status" || cmd === "doctor") {
     const catalog = loadPricingCatalog();
+    const accountQuota = await resolveAntigravityAccountQuota(catalog, {
+      allowNetwork: true,
+      forceRefresh: true,
+    });
     const report = {
       node: process.version,
       sqliteAvailable: Boolean(getDatabaseSync()),
@@ -309,7 +314,16 @@ function main() {
       pricingSource: catalog.source,
       pricingModelCount: Object.keys(catalog.models).length,
       style: catalog.style,
-      weeklyQuotaUsd: catalog.weeklyQuotaUsd,
+      antigravityAccount: {
+        scope: accountQuota.scope || null,
+        email: accountQuota.emailMask || null,
+        tier: accountQuota.tier,
+        multiplier: accountQuota.multiplier,
+        source: accountQuota.source,
+        impliedNeonWeeklyUsd: accountQuota.impliedNeonWeeklyUsd ?? null,
+        weeklyUsedPercent: accountQuota.weeklyUsedPercent ?? null,
+      },
+      weeklyQuotaUsd: accountQuota.weeklyQuotaUsd,
       agents: checkAgentStatus(),
     };
     console.log(JSON.stringify(report, null, 2));
@@ -332,4 +346,4 @@ function main() {
   );
 }
 
-main();
+await main();

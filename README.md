@@ -70,21 +70,26 @@ node ./bin/cli.mjs uninstall --all
 ## 计费与周额度口径
 
 - **价格源**：自动只读加载本机 [TokenBar](https://github.com/wuruoye/TokenBar) 的 `openrouter-pricing.json`（macOS / Windows / Linux 自动探测，或通过 `AGENT_TRACE_TOKENBAR_PRICING` 指定路径），未安装 TokenBar 时自动使用同步内置价表（涵盖 Gemini 4 / OpenAI GPT-6 & GPT-5 / Claude 5.5 & 4.x，含长上下文阶梯与 Anthropic `5m`/`1h` 缓存写入单价）。
-- **周额度千分比（`‰`）**：默认配置 `Neon = 2400`、`Carbon = 800`（`10‰ = 1%`）。可在本地状态目录下的 `config.json` 自定义各模型周额度基准或单价覆盖：
+- **周额度占比（自适应 `‰` / `%`）**：单轮占比 `< 1%` 显示千分比（如 `0.42‰`、`4.2‰`），`>= 1%` 自动切换百分比（如 `1.25%`、`12.0%`）。
+- **Antigravity 按账号自动校准**：按本机 `credential-user-scope` 区分账号，通过本机 `RetrieveUserQuotaSummary`（及 TokenBar 本地额度记录）反推当前账号满周额度，自动吸附标准档位：`1x`（Pro，`Neon = 120` / `Carbon = 40`）、`5x`（Ultra 5x，`Neon = 600` / `Carbon = 200`，冷启动默认）、`20x`（Ultra 20x，`Neon = 2400` / `Carbon = 800`）。切号或升降配自动切换，也可在本地状态目录的 `config.json` 中显式覆盖：
 
 ```json
 {
   "style": "muted",
+  "antigravityTier": "5x",
+  "accountTiers": {
+    "<credential-user-scope>": "5x"
+  },
   "weeklyQuotaUsd": {
-    "neon": 2400,
-    "carbon": 800,
+    "neon": 600,
+    "carbon": 200,
     "astra": 1000
   }
 }
 ```
 
 - `style`（仅 Antigravity 生效）：默认 `"muted"`（与系统步骤行同色号的 `--muted-foreground` 灰色纯文本行，无 `Error` 前缀、无代码框），可选 `"plain"`（正文色纯文本）、`"muted_quote"`、`"code_quote"`、`"code"`、`"note"`、`"error"`，亦可用环境变量 `AGENT_TRACE_STYLE` 临时覆盖。
-- 环境变量 `AGENT_TRACE_WEEKLY_USD` / `CODEX_TRACE_WEEKLY_USD` 可为未单独配置基准的模型提供默认周额度美元值。
+- 环境变量 `AGENT_TRACE_AGY_TIER`（如 `1x` / `5x` / `20x`）可临时强制指定 Antigravity 档位；`AGENT_TRACE_WEEKLY_USD` / `CODEX_TRACE_WEEKLY_USD` 可为未单独配置基准的模型提供默认周额度美元值。
 
 ## 隐私与安全
 

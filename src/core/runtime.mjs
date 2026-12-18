@@ -102,9 +102,19 @@ export function readJsonSafe(filePath, fallback = null) {
 
 export function writeJsonAtomic(filePath, data) {
   ensureDir(path.dirname(filePath));
+  const payload = JSON.stringify(data, null, 2) + "\n";
   const tmp = `${filePath}.${process.pid}.${Date.now()}.tmp`;
-  fs.writeFileSync(tmp, JSON.stringify(data, null, 2) + "\n", { encoding: "utf8", mode: 0o600 });
-  fs.renameSync(tmp, filePath);
+  fs.writeFileSync(tmp, payload, { encoding: "utf8", mode: 0o600 });
+  try {
+    fs.renameSync(tmp, filePath);
+  } catch {
+    fs.writeFileSync(filePath, payload, { encoding: "utf8", mode: 0o600 });
+    try {
+      fs.unlinkSync(tmp);
+    } catch {
+      // ignore cleanup error
+    }
+  }
 }
 
 export function sleepMs(ms) {

@@ -3,10 +3,63 @@ import os from "node:os";
 import path from "node:path";
 import { expandHome, getStateDir, logLine } from "./runtime.mjs";
 
-export const DEFAULT_WEEKLY_QUOTA_USD = {
-  neon: 2400,
-  carbon: 800,
+export const ANTIGRAVITY_BASE_1X_WEEKLY_USD = {
+  neon: 120,
+  carbon: 40,
+  argon: 40,
+  hydrogen: 120,
 };
+
+export const DEFAULT_ANTIGRAVITY_MULTIPLIER = 5;
+export const DEFAULT_ANTIGRAVITY_TIER = `${DEFAULT_ANTIGRAVITY_MULTIPLIER}x`;
+
+export function buildAntigravityWeeklyQuota(multiplier = DEFAULT_ANTIGRAVITY_MULTIPLIER) {
+  const m = Number(multiplier);
+  const scale = Number.isFinite(m) && m > 0 ? m : DEFAULT_ANTIGRAVITY_MULTIPLIER;
+  const out = {};
+  for (const [k, base] of Object.entries(ANTIGRAVITY_BASE_1X_WEEKLY_USD)) {
+    out[k] = Math.round(base * scale * 100) / 100;
+  }
+  return out;
+}
+
+export function parseAntigravityTier(raw) {
+  if (raw === null || raw === undefined) return null;
+  if (typeof raw === "number") {
+    if (!Number.isFinite(raw) || raw <= 0) return null;
+    const label = Number.isInteger(raw) ? `${raw}x` : `${Number(raw.toFixed(2))}x`;
+    return { tier: label, multiplier: raw };
+  }
+  const s = String(raw).trim().toLowerCase();
+  if (!s) return null;
+  const aliases = {
+    pro: 1,
+    "ai-pro": 1,
+    "google-ai-pro": 1,
+    "team-standard": 1,
+    "team-premium": 5,
+    "ultra-5x": 5,
+    "ultra5x": 5,
+    "ultra-20x": 20,
+    "ultra20x": 20,
+    ultra: 20,
+  };
+  if (aliases[s]) {
+    const mult = aliases[s];
+    return { tier: `${mult}x`, multiplier: mult };
+  }
+  const m = /^(\d+(?:\.\d+)?)x?$/.exec(s);
+  if (m) {
+    const mult = Number(m[1]);
+    if (Number.isFinite(mult) && mult > 0) {
+      const label = Number.isInteger(mult) ? `${mult}x` : `${Number(mult.toFixed(2))}x`;
+      return { tier: label, multiplier: mult };
+    }
+  }
+  return null;
+}
+
+export const DEFAULT_WEEKLY_QUOTA_USD = buildAntigravityWeeklyQuota(DEFAULT_ANTIGRAVITY_MULTIPLIER);
 
 const ASTRA_63_RATE = {
   rates: { input: 8e-6, cacheRead: 4e-7, output: 40e-6, cacheWrite: 10e-6 },
@@ -290,15 +343,23 @@ export function resetPricingCache() {
 export function getTokenBarPricingCandidates() {
   const override = process.env.AGENT_TRACE_TOKENBAR_PRICING || process.env.ORCH_TRACE_TOKENBAR_PRICING;
   if (override) return [expandHome(override)];
+  const home = process.env.AGENT_TRACE_HOME || os.homedir();
   const paths = [];
-  paths.push(path.join(os.homedir(), "Library", "Application Support", "TokenBar", "pricing", "openrouter-pricing.json"));
+  if (process.env.AGENT_TRACE_TOKENBAR_DIR) {
+    const customDir = expandHome(process.env.AGENT_TRACE_TOKENBAR_DIR);
+    paths.push(path.join(customDir, "pricing", "openrouter-pricing.json"));
+    paths.push(path.join(customDir, "openrouter-pricing.json"));
+  }
+  paths.push(path.join(home, "Library", "Application Support", "TokenBar", "pricing", "openrouter-pricing.json"));
+  if (process.env.LOCALAPPDATA) {
+    paths.push(path.join(process.env.LOCALAPPDATA, "com.wuruoye.tokenbar.windows", "pricing", "openrouter-pricing.json"));
+    paths.push(path.join(process.env.LOCALAPPDATA, "com.wuruoye.tokenbar.windows", "openrouter-pricing.json"));
+    paths.push(path.join(process.env.LOCALAPPDATA, "TokenBar", "pricing", "openrouter-pricing.json"));
+  }
   if (process.env.APPDATA) {
     paths.push(path.join(process.env.APPDATA, "TokenBar", "pricing", "openrouter-pricing.json"));
   }
-  if (process.env.LOCALAPPDATA) {
-    paths.push(path.join(process.env.LOCALAPPDATA, "TokenBar", "pricing", "openrouter-pricing.json"));
-  }
-  const xdgConfig = process.env.XDG_CONFIG_HOME || path.join(os.homedir(), ".config");
+  const xdgConfig = process.env.XDG_CONFIG_HOME || path.join(home, ".config");
   paths.push(path.join(xdgConfig, "TokenBar", "pricing", "openrouter-pricing.json"));
   return paths;
 }
@@ -375,7 +436,10 @@ export function normalizeCatalogModelKey(rawModel) {
 
 export function loadPricingCatalog() {
   const override = process.env.AGENT_TRACE_TOKENBAR_PRICING || process.env.ORCH_TRACE_TOKENBAR_PRICING || "";
-  const cacheKey = `${getStateDir()}|${override}`;
+  const envTier = process.env.AGENT_TRACE_AGY_TIER || "";
+  const tbDir = process.env.AGENT_TRACE_TOKENBAR_DIR || "";
+  const homeKey = process.env.AGENT_TRACE_HOME || "";
+  const cacheKey = `${getStateDir()}|${override}|${envTier}|${tbDir}|${homeKey}`;
   if (cachedPricing.key === cacheKey && cachedPricing.catalog) {
     return cachedPricing.catalog;
   }
@@ -398,8 +462,11 @@ export function loadPricingCatalog() {
   }
 
   const customModels = {};
-  const weeklyQuotaUsd = { ...DEFAULT_WEEKLY_QUOTA_USD };
+  const explicitWeeklyQuotaUsd = {};
+  let antigravityTier = null;
+  const accountTiers = {};
   let style = "muted";
+  const reservedKeys = new Set(["weeklyQuotaUsd", "style", "models", "antigravityTier", "accountTiers"]);
   const configCandidates = [path.join(getStateDir(), "config.json"), path.join(getStateDir(), "pricing.json")];
   for (const cfgFile of configCandidates) {
     if (!fs.existsSync(cfgFile)) continue;
@@ -408,15 +475,26 @@ export function loadPricingCatalog() {
       if (typeof custom?.style === "string" && custom.style.trim()) {
         style = custom.style.trim().toLowerCase();
       }
+      if (custom?.antigravityTier !== undefined && custom?.antigravityTier !== null) {
+        const parsedTier = parseAntigravityTier(custom.antigravityTier);
+        if (parsedTier) antigravityTier = parsedTier;
+      }
+      if (custom?.accountTiers && typeof custom.accountTiers === "object") {
+        for (const [k, v] of Object.entries(custom.accountTiers)) {
+          const parsedTier = parseAntigravityTier(v);
+          const cleanKey = String(k || "").trim().toLowerCase();
+          if (cleanKey && parsedTier) accountTiers[cleanKey] = parsedTier;
+        }
+      }
       if (custom?.weeklyQuotaUsd && typeof custom.weeklyQuotaUsd === "object") {
         for (const [k, v] of Object.entries(custom.weeklyQuotaUsd)) {
           const num = Number(v);
-          if (Number.isFinite(num) && num > 0) weeklyQuotaUsd[k.toLowerCase()] = num;
+          if (Number.isFinite(num) && num > 0) explicitWeeklyQuotaUsd[k.toLowerCase()] = num;
         }
       }
       const modelOverrides = custom?.models && typeof custom.models === "object" ? custom.models : custom;
       for (const [k, v] of Object.entries(modelOverrides || {})) {
-        if (k === "weeklyQuotaUsd" || k === "style" || k === "models") continue;
+        if (reservedKeys.has(k)) continue;
         const normalized = normalizeCustomModelEntry(v);
         if (!normalized) continue;
         customModels[k.toLowerCase()] = normalized;
@@ -427,7 +505,23 @@ export function loadPricingCatalog() {
     }
   }
 
-  const catalog = { models, customModels, weeklyQuotaUsd, style, source };
+  const envParsedTier = parseAntigravityTier(envTier);
+  const baseTierMultiplier = envParsedTier?.multiplier ?? antigravityTier?.multiplier ?? DEFAULT_ANTIGRAVITY_MULTIPLIER;
+  const weeklyQuotaUsd = {
+    ...buildAntigravityWeeklyQuota(baseTierMultiplier),
+    ...explicitWeeklyQuotaUsd,
+  };
+
+  const catalog = {
+    models,
+    customModels,
+    weeklyQuotaUsd,
+    explicitWeeklyQuotaUsd,
+    antigravityTier,
+    accountTiers,
+    style,
+    source,
+  };
   cachedPricing = { key: cacheKey, catalog };
   return catalog;
 }

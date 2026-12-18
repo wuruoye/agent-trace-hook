@@ -119,13 +119,21 @@ export function fmtUsd(v) {
   return `$${val.toFixed(2)}`;
 }
 
-export function fmtPermille(ratio) {
+export function fmtQuotaRatio(ratio) {
   if (ratio === null || ratio === undefined || !(ratio > 0)) return "";
+  if (ratio >= 0.00995) {
+    const pct = Math.max(1, ratio * 100);
+    if (pct >= 100) return `${Math.round(pct)}%`;
+    if (pct >= 10) return `${pct.toFixed(1)}%`;
+    return `${pct.toFixed(2)}%`;
+  }
   const pm = ratio * 1000;
   if (pm < 0.01) return "<0.01‰";
   if (pm < 1) return `${pm.toFixed(2)}‰`;
   return `${pm.toFixed(1)}‰`;
 }
+
+export const fmtPermille = fmtQuotaRatio;
 
 export function fmtTtft(ms) {
   if (ms === null || ms === undefined || ms < 0) return "";
@@ -159,7 +167,7 @@ export function buildModelStatChip(m, includeCostAndQuota = true) {
   }
   if (includeCostAndQuota) {
     const costText = fmtUsd(m.costUsd);
-    const quota = fmtPermille(m.quotaRatio);
+    const quota = fmtQuotaRatio(m.quotaRatio);
     parts.push(quota && m.costUsd !== null ? `${costText}/${quota}` : costText);
   }
   return parts.join(" ");
@@ -171,7 +179,7 @@ export function buildTurnBanners(turn, modelRows, outModel) {
   const hasUnknownCost = modelRows.some((m) => m.costUsd === null || m.costUsd === undefined);
   const totalCostUsd = hasUnknownCost ? null : modelRows.reduce((acc, m) => acc + m.costUsd, 0);
   const totalQuotaRatio = modelRows.reduce((acc, m) => acc + (m.quotaRatio || 0), 0);
-  const totalQuotaText = totalQuotaRatio > 0 ? `/周${fmtPermille(totalQuotaRatio)}` : "";
+  const totalQuotaText = totalQuotaRatio > 0 ? `/周${fmtQuotaRatio(totalQuotaRatio)}` : "";
   const costSegment = totalCostUsd === null ? "费用未知" : `共${fmtUsd(totalCostUsd)}${totalQuotaText}`;
   const head = `📊 ${turnTag} 输出 ${outModel.compactLabel} · ${costSegment}`;
 
@@ -201,7 +209,7 @@ export function buildSwitchBanner(turn, prevSeg, nextCompactLabel) {
     prevSeg.cacheWrite ?? prevSeg.cacheCreate ?? 0,
     prevSeg.cacheWrite1h ?? 0
   );
-  const quota = fmtPermille(prevSeg.quotaRatio);
+  const quota = fmtQuotaRatio(prevSeg.quotaRatio);
   const costText = fmtUsd(prevSeg.costUsd);
   const costPart = quota && prevSeg.costUsd !== null ? `${costText}/周${quota}` : costText;
   const parts = [`上阶段 ${prevSeg.stepCount}步`, hitPct !== null ? `缓${hitPct}%` : "", costPart].filter(Boolean);

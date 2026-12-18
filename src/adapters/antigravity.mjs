@@ -9,6 +9,10 @@ import {
   formatUserMarkdown,
 } from "../core/format.mjs";
 import {
+  resolveAntigravityAccountQuota,
+  resolveAntigravityAccountQuotaSync,
+} from "../core/antigravity_quota.mjs";
+import {
   estimateStepCost,
   loadPricingCatalog,
   resolveWeeklyQuotaBaseline,
@@ -570,7 +574,7 @@ function discoverChildConversations(cid, transcriptPath, state) {
   return children;
 }
 
-function collectChildModelGroups(cid, transcriptPath, state, windowStartMs, catalog) {
+function collectChildModelGroups(cid, transcriptPath, state, windowStartMs, catalog, weeklyQuotaUsd = catalog.weeklyQuotaUsd) {
   const groups = new Map();
   const nextCursors = {};
   const children = discoverChildConversations(cid, transcriptPath, state);
@@ -630,7 +634,7 @@ function collectChildModelGroups(cid, transcriptPath, state, windowStartMs, cata
   }
 
   return {
-    childGroups: [...groups.values()].map((g) => finalizeModelStats(g, catalog.weeklyQuotaUsd)),
+    childGroups: [...groups.values()].map((g) => finalizeModelStats(g, weeklyQuotaUsd)),
     nextCursors,
   };
 }
@@ -725,8 +729,9 @@ function handlePreInvocation(event) {
     return {};
   }
 
+  const accountQuota = resolveAntigravityAccountQuotaSync(catalog, { transcriptPath: event.transcriptPath });
   const segments = groupModelSegments(turn.steps, catalog);
-  const prevSeg = finalizeModelStats(segments[segments.length - 1], catalog.weeklyQuotaUsd);
+  const prevSeg = finalizeModelStats(segments[segments.length - 1], accountQuota.weeklyQuotaUsd);
   const line = buildSwitchBanner(turn, prevSeg, nextCompact);
 
   state.lastSwitchKey = switchKey;
@@ -935,7 +940,7 @@ function readTurnTimingsWithRetry(cid, steps, transcriptPath) {
   return timings;
 }
 
-function handlePostInvocation(event) {
+async function handlePostInvocation(event) {
   if (!shouldHandleEvent(event)) return {};
   const cid = String(event.conversationId);
   const catalog = loadPricingCatalog();
@@ -966,10 +971,23 @@ function handlePostInvocation(event) {
   const segments = groupModelSegments(turn.steps, catalog);
   if (segments.length === 0) return {};
 
+  const accountQuota = await resolveAntigravityAccountQuota(catalog, {
+    transcriptPath: event.transcriptPath,
+    allowNetwork: true,
+  });
+  const effectiveWeeklyQuota = accountQuota.weeklyQuotaUsd;
+
   const nowMs = Date.now();
   const windowStartMs = state.lastSummaryAtMs > 0 ? state.lastSummaryAtMs : turn.turnStartMs;
-  const { childGroups, nextCursors } = collectChildModelGroups(cid, event.transcriptPath, state, windowStartMs, catalog);
-  const modelRows = aggregateTurnModels(segments, childGroups, catalog.weeklyQuotaUsd);
+  const { childGroups, nextCursors } = collectChildModelGroups(
+    cid,
+    event.transcriptPath,
+    state,
+    windowStartMs,
+    catalog,
+    effectiveWeeklyQuota
+  );
+  const modelRows = aggregateTurnModels(segments, childGroups, effectiveWeeklyQuota);
   const finalCompact = formatCompactModel(lastStep.model);
   const outModel =
     modelRows.find((m) => !m.isSubagent && m.compactLabel === finalCompact) || modelRows[modelRows.length - 1];

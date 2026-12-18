@@ -1,6 +1,7 @@
 import assert from "node:assert/strict";
 import { spawnSync } from "node:child_process";
 import fs from "node:fs";
+import http from "node:http";
 import os from "node:os";
 import path from "node:path";
 import { fileURLToPath } from "node:url";
@@ -10,14 +11,21 @@ import { handleCodexEvent } from "../src/adapters/codex.mjs";
 import { handleCursorEvent } from "../src/adapters/cursor.mjs";
 import { handleGeminiEvent } from "../src/adapters/gemini.mjs";
 import {
+  resolveAntigravityAccountQuota,
+  resolveAntigravityAccountQuotaSync,
+  snapAntigravityTier,
+} from "../src/core/antigravity_quota.mjs";
+import {
   buildSwitchBanner,
   buildTurnBanners,
+  fmtQuotaRatio,
   formatCompactModel,
   formatUserMarkdown,
 } from "../src/core/format.mjs";
 import {
   estimateStepCost,
   loadPricingCatalog,
+  parseAntigravityTier,
   resetPricingCache,
   resolveWeeklyQuotaBaseline,
 } from "../src/core/pricing.mjs";
@@ -136,12 +144,34 @@ async function testPricingAndFormat() {
   const stateDir = makeTmpDir("ath-pricing-");
   process.env.AGENT_TRACE_STATE_DIR = stateDir;
   process.env.AGENT_TRACE_TOKENBAR_PRICING = path.join(stateDir, "nonexistent.json");
+  delete process.env.AGENT_TRACE_AGY_TIER;
   resetPricingCache();
 
   const catalog = loadPricingCatalog();
   assert.equal(catalog.style, "muted");
-  assert.equal(catalog.weeklyQuotaUsd.neon, 2400);
-  assert.equal(catalog.weeklyQuotaUsd.carbon, 800);
+  assert.equal(catalog.weeklyQuotaUsd.neon, 600);
+  assert.equal(catalog.weeklyQuotaUsd.carbon, 200);
+  assert.equal(catalog.weeklyQuotaUsd.argon, 200);
+  assert.equal(catalog.weeklyQuotaUsd.hydrogen, 600);
+
+  // Tier parser
+  assert.deepEqual(parseAntigravityTier("5x"), { tier: "5x", multiplier: 5 });
+  assert.deepEqual(parseAntigravityTier("20x"), { tier: "20x", multiplier: 20 });
+  assert.deepEqual(parseAntigravityTier("pro"), { tier: "1x", multiplier: 1 });
+  assert.deepEqual(parseAntigravityTier("ultra"), { tier: "20x", multiplier: 20 });
+  assert.deepEqual(parseAntigravityTier(5), { tier: "5x", multiplier: 5 });
+  assert.equal(parseAntigravityTier("invalid"), null);
+
+  // Adaptive quota unit (<1% uses ‰, >=1% uses %)
+  assert.equal(fmtQuotaRatio(0.000005), "<0.01‰");
+  assert.equal(fmtQuotaRatio(0.00028), "0.28‰");
+  assert.equal(fmtQuotaRatio(0.0042), "4.2‰");
+  assert.equal(fmtQuotaRatio(0.00994), "9.9‰");
+  assert.equal(fmtQuotaRatio(0.00995), "1.00%");
+  assert.equal(fmtQuotaRatio(0.01), "1.00%");
+  assert.equal(fmtQuotaRatio(0.0125), "1.25%");
+  assert.equal(fmtQuotaRatio(0.125), "12.5%");
+  assert.equal(fmtQuotaRatio(1.0), "100%");
 
   // Neon & Carbon pricing match TokenBar bundled rates
   const carbonCost = estimateStepCost(
@@ -175,9 +205,9 @@ async function testPricingAndFormat() {
   // 1000*4e-6 + 50000*2e-7 + 2000*5e-6 + 5000*8e-6 + 1000*20e-6 = 0.004 + 0.01 + 0.01 + 0.04 + 0.02 = 0.084
   assert.ok(Math.abs(opusCost - 0.084) < 1e-9, `unexpected opus 1h cache write cost: ${opusCost}`);
 
-  // Weekly quota resolution
-  assert.equal(resolveWeeklyQuotaBaseline("gemini-4-neon-high", catalog.weeklyQuotaUsd, "antigravity"), 2400);
-  assert.equal(resolveWeeklyQuotaBaseline("gemini-4-carbon-high", catalog.weeklyQuotaUsd, "antigravity"), 800);
+  // Weekly quota resolution (default 5x: neon=600, carbon=200)
+  assert.equal(resolveWeeklyQuotaBaseline("gemini-4-neon-high", catalog.weeklyQuotaUsd, "antigravity"), 600);
+  assert.equal(resolveWeeklyQuotaBaseline("gemini-4-carbon-high", catalog.weeklyQuotaUsd, "antigravity"), 200);
 
   // Compact model labels
   assert.equal(formatCompactModel("gemini-4-neon-high"), "Neon(H)");
@@ -185,7 +215,7 @@ async function testPricingAndFormat() {
   assert.equal(formatCompactModel("gpt-6.3-astra", "xhigh"), "Astra6.3(X)");
   assert.equal(formatCompactModel("claude-opus-5-5-20260601", "high"), "Opus5.5(H)");
 
-  // Exact canonical banner format check
+  // Exact canonical banner format check (on 5x: Carbon 0.22/200=1.1‰, Neon 0.34/600=0.57‰, sum=1.7‰)
   const m1 = {
     compactLabel: "Carbon(H)",
     stepCount: 1,
@@ -197,7 +227,7 @@ async function testPricingAndFormat() {
     cacheWrite1h: 0,
     coldStarts: 0,
     costUsd: 0.22,
-    quotaRatio: 0.22 / 800,
+    quotaRatio: 0.22 / 200,
   };
   const m2 = {
     compactLabel: "Neon(H)",
@@ -210,19 +240,27 @@ async function testPricingAndFormat() {
     cacheWrite1h: 0,
     coldStarts: 0,
     costUsd: 0.34,
-    quotaRatio: 0.34 / 2400,
+    quotaRatio: 0.34 / 600,
   };
   const twoModelLines = buildTurnBanners({ startTurnNumber: 19, endTurnNumber: 19 }, [m1, m2], m2);
   assert.equal(twoModelLines.length, 1);
   assert.equal(
     twoModelLines[0],
-    "📊 #19 输出 Neon(H) · 共$0.56/周0.42‰ ｜ Carbon(H) 1步 首10s 75t/s 缓96.7% $0.22/0.28‰ ｜ Neon(H) 3步 首7.6s 111t/s 缓98.9% $0.34/0.14‰"
+    "📊 #19 输出 Neon(H) · 共$0.56/周1.7‰ ｜ Carbon(H) 1步 首10s 75t/s 缓96.7% $0.22/1.1‰ ｜ Neon(H) 3步 首7.6s 111t/s 缓98.9% $0.34/0.57‰"
+  );
+
+  // Heavy turn >= 1% switches smoothly from ‰ to %
+  const heavyNeon = { ...m2, costUsd: 7.5, quotaRatio: 7.5 / 600 };
+  const heavyLines = buildTurnBanners({ startTurnNumber: 20, endTurnNumber: 20 }, [heavyNeon], heavyNeon);
+  assert.equal(
+    heavyLines[0],
+    "📊 #20 输出 Neon(H) · 共$7.50/周1.25% ｜ Neon(H) 3步 首7.6s 111t/s 缓98.9%"
   );
 
   // Single model omits duplicate tail cost/quota
   const oneModelLines = buildTurnBanners({ startTurnNumber: 19, endTurnNumber: 19 }, [m1], m1);
   assert.equal(oneModelLines.length, 1);
-  assert.equal(oneModelLines[0], "📊 #19 输出 Carbon(H) · 共$0.22/周0.28‰ ｜ Carbon(H) 1步 首10s 75t/s 缓96.7%");
+  assert.equal(oneModelLines[0], "📊 #19 输出 Carbon(H) · 共$0.22/周1.1‰ ｜ Carbon(H) 1步 首10s 75t/s 缓96.7%");
 
   // Plain user_markdown escapes $ and has NO backticks and NO Error prefix
   const md = formatUserMarkdown(twoModelLines, "plain");
@@ -244,12 +282,12 @@ async function testPricingAndFormat() {
   assert.ok(!mutedOut.injectSteps[0].systemMessage.metadata.user_markdown.includes("\\$"));
   assert.ok(!mutedOut.injectSteps[0].systemMessage.metadata.user_markdown.includes("`"));
 
-  const plainOut = emitAntigravityBanners(["📊 #19 输出 Carbon(H) · 共$0.22/周0.28‰"], "plain");
-  assert.equal(plainOut.injectSteps[0].systemMessage.metadata.user_markdown, "📊 #19 输出 Carbon(H) · 共\\$0.22/周0.28‰");
+  const plainOut = emitAntigravityBanners(["📊 #19 输出 Carbon(H) · 共$0.22/周1.1‰"], "plain");
+  assert.equal(plainOut.injectSteps[0].systemMessage.metadata.user_markdown, "📊 #19 输出 Carbon(H) · 共\\$0.22/周1.1‰");
 
   // Switch banner format
   const sw = buildSwitchBanner({ startTurnNumber: 19, endTurnNumber: 19 }, m1, "Neon(H)");
-  assert.equal(sw, "⚡ #19 切换 Carbon(H) → Neon(H) ｜ 上阶段 1步 · 缓96.7% · $0.22/周0.28‰");
+  assert.equal(sw, "⚡ #19 切换 Carbon(H) → Neon(H) ｜ 上阶段 1步 · 缓96.7% · $0.22/周1.1‰");
 
   fs.rmSync(stateDir, { recursive: true, force: true });
 }
@@ -260,6 +298,10 @@ async function testAntigravityAdapter() {
   const agyRoot = path.join(root, "antigravity");
   process.env.AGENT_TRACE_STATE_DIR = stateDir;
   process.env.AGENT_TRACE_TOKENBAR_PRICING = path.join(stateDir, "none.json");
+  process.env.AGENT_TRACE_AGY_APP_DATA_DIR = path.join(root, "app-data");
+  process.env.AGENT_TRACE_TOKENBAR_DIR = path.join(root, "tokenbar");
+  delete process.env.AGENT_TRACE_AGY_DAEMON_DIR;
+  delete process.env.AGENT_TRACE_AGY_TIER;
   resetPricingCache();
 
   const cid = "11111111-1111-1111-1111-111111111111";
@@ -896,6 +938,10 @@ async function testAntigravityPendingAsyncSuppression() {
   const agyRoot = path.join(root, "antigravity");
   process.env.AGENT_TRACE_STATE_DIR = stateDir;
   process.env.AGENT_TRACE_TOKENBAR_PRICING = path.join(stateDir, "none.json");
+  process.env.AGENT_TRACE_AGY_APP_DATA_DIR = path.join(root, "app-data");
+  process.env.AGENT_TRACE_TOKENBAR_DIR = path.join(root, "tokenbar");
+  delete process.env.AGENT_TRACE_AGY_DAEMON_DIR;
+  delete process.env.AGENT_TRACE_AGY_TIER;
   resetPricingCache();
 
   const t0 = Date.now() - 20000;
@@ -1134,9 +1180,279 @@ async function testAntigravityPendingAsyncSuppression() {
   fs.rmSync(root, { recursive: true, force: true });
 }
 
+async function testAntigravityAccountQuotaCalibration() {
+  // 1) Tier snapping boundaries
+  assert.equal(snapAntigravityTier(115)?.tier, "1x");
+  assert.equal(snapAntigravityTier(574.32)?.tier, "5x");
+  assert.equal(snapAntigravityTier(2350)?.tier, "20x");
+  assert.equal(snapAntigravityTier(10), null);
+  assert.equal(snapAntigravityTier(50000), null);
+
+  const root = makeTmpDir("ath-agy-calib-");
+  const stateDir = path.join(root, "state");
+  const appDataDir = path.join(root, "app-data");
+  const tbDir = path.join(root, "tokenbar");
+  const agyRoot = path.join(root, "antigravity");
+  const daemonDir = path.join(agyRoot, "daemon");
+  const brainDir = path.join(agyRoot, "brain");
+  fs.mkdirSync(appDataDir, { recursive: true });
+  fs.mkdirSync(tbDir, { recursive: true });
+  fs.mkdirSync(daemonDir, { recursive: true });
+  fs.mkdirSync(brainDir, { recursive: true });
+
+  process.env.AGENT_TRACE_STATE_DIR = stateDir;
+  process.env.AGENT_TRACE_TOKENBAR_PRICING = path.join(stateDir, "none.json");
+  process.env.AGENT_TRACE_AGY_APP_DATA_DIR = appDataDir;
+  process.env.AGENT_TRACE_TOKENBAR_DIR = tbDir;
+  process.env.AGENT_TRACE_AGY_DAEMON_DIR = daemonDir;
+  delete process.env.AGENT_TRACE_AGY_TIER;
+  resetPricingCache();
+
+  const APPLE_EPOCH = 978307200;
+  const nowMs = Date.now();
+  const resetMs = nowMs + 3 * 86400_000;
+  const baseMs = nowMs - 30 * 60_000;
+
+  // 2) TokenBar bootstrap immediately identifies 5x account from baseline + local transcript cost
+  fs.writeFileSync(path.join(appDataDir, "credential-user-scope"), "u_acct_5x\n", "utf8");
+  fs.writeFileSync(
+    path.join(appDataDir, "app_storage.json"),
+    JSON.stringify({ "agy.onboarding.lastLoginUsername": "alice@example.com" }),
+    "utf8"
+  );
+  fs.writeFileSync(
+    path.join(tbDir, "quota-snapshots.json"),
+    JSON.stringify({
+      snapshots: [
+        {
+          platform: "antigravity",
+          snapshot: {
+            updatedAt: nowMs / 1000 - APPLE_EPOCH,
+            weekly: { usageKnown: true, usedPercent: 20.28, resetsAt: resetMs / 1000 - APPLE_EPOCH, windowMinutes: 10080 },
+          },
+        },
+      ],
+    }),
+    "utf8"
+  );
+  fs.writeFileSync(
+    path.join(tbDir, "weekly-quota-usage.json"),
+    JSON.stringify({
+      histories: [
+        {
+          platform: "antigravity",
+          history: {
+            currentWindowStart: (resetMs - 7 * 86400_000) / 1000 - APPLE_EPOCH,
+            currentWindowEnd: resetMs / 1000 - APPLE_EPOCH,
+            lastSampledAt: nowMs / 1000 - APPLE_EPOCH,
+            highWaterUsedPercent: 20.28,
+            baselines: [{ sampledAt: baseMs / 1000 - APPLE_EPOCH, usedPercent: 18.51 }],
+            increments: [],
+          },
+        },
+      ],
+    }),
+    "utf8"
+  );
+  // $10.20 of Neon spend: 2M input * 3e-6 = $6.00 + 280k output * 15e-6 = $4.20 => $10.20 / 1.77% = $576.27 => 5x
+  const tx5x = path.join(brainDir, "conv-5x", ".system_generated", "logs", "transcript.jsonl");
+  writeJsonl(tx5x, [
+    {
+      step_index: 1,
+      type: "PLANNER_RESPONSE",
+      source: "MODEL",
+      status: "DONE",
+      created_at: new Date(baseMs + 5000).toISOString(),
+      model: "gemini-4-neon-high",
+      input_tokens: 2000000,
+      cache_read_tokens: 0,
+      output_tokens: 280000,
+    },
+  ]);
+
+  const catalog = loadPricingCatalog();
+  const res5x = await resolveAntigravityAccountQuota(catalog, { transcriptPath: tx5x, allowNetwork: true });
+  assert.equal(res5x.scope, "u_acct_5x");
+  assert.equal(res5x.tier, "5x");
+  assert.equal(res5x.multiplier, 5);
+  assert.equal(res5x.source, "calibrated:tokenbar-bootstrap");
+  assert.equal(res5x.weeklyQuotaUsd.neon, 600);
+  assert.equal(res5x.weeklyQuotaUsd.carbon, 200);
+
+  // 3) Live loopback RetrieveUserQuotaSummary self-calibration on a 20x account (no TokenBar files)
+  fs.rmSync(tbDir, { recursive: true, force: true });
+  fs.mkdirSync(tbDir, { recursive: true });
+  fs.rmSync(path.join(brainDir, "conv-5x"), { recursive: true, force: true });
+
+  let serverUsedPct = 10.0;
+  const server = http.createServer((req, res) => {
+    if (req.url === "/exa.language_server_pb.LanguageServerService/RetrieveUserQuotaSummary" && req.headers["x-codeium-csrf-token"] === "test-csrf") {
+      res.writeHead(200, { "Content-Type": "application/json" });
+      res.end(
+        JSON.stringify({
+          response: {
+            groups: [
+              {
+                displayName: "Gemini Models",
+                buckets: [
+                  {
+                    bucketId: "gemini-weekly",
+                    window: "weekly",
+                    remainingFraction: 1 - serverUsedPct / 100,
+                    resetTime: new Date(resetMs).toISOString(),
+                  },
+                ],
+              },
+            ],
+          },
+        })
+      );
+      return;
+    }
+    res.writeHead(404);
+    res.end();
+  });
+
+  await new Promise((resolve) => server.listen(0, "127.0.0.1", resolve));
+  try {
+    const port = server.address().port;
+    fs.writeFileSync(
+      path.join(daemonDir, "hub_test.json"),
+      JSON.stringify({ pid: process.pid, httpPort: port, csrfToken: "test-csrf" }),
+      "utf8"
+    );
+
+    // Switch to a brand new 20x account: turn 1 cold-start defaults to 5x and sets anchor
+    fs.writeFileSync(path.join(appDataDir, "credential-user-scope"), "u_acct_20x\n", "utf8");
+    const tx20x = path.join(brainDir, "conv-20x", ".system_generated", "logs", "transcript.jsonl");
+    writeJsonl(tx20x, []);
+    const coldRes = await resolveAntigravityAccountQuota(catalog, { transcriptPath: tx20x, allowNetwork: true });
+    assert.equal(coldRes.scope, "u_acct_20x");
+    assert.equal(coldRes.tier, "5x");
+    assert.equal(coldRes.source, "default-5x");
+
+    // Spend $4.80 Neon + $0.80 Carbon (= $2.40 Neon-equiv) => $7.20 weighted, delta = +0.30% => implied $2400 => 20x
+    appendJsonl(tx20x, [
+      {
+        step_index: 1,
+        type: "PLANNER_RESPONSE",
+        source: "MODEL",
+        status: "DONE",
+        created_at: new Date(Date.now() + 2000).toISOString(),
+        model: "gemini-4-neon-high",
+        input_tokens: 1600000,
+        cache_read_tokens: 0,
+        output_tokens: 0,
+      },
+      {
+        step_index: 2,
+        type: "PLANNER_RESPONSE",
+        source: "MODEL",
+        status: "DONE",
+        created_at: new Date(Date.now() + 3000).toISOString(),
+        model: "gemini-4-carbon-high",
+        input_tokens: 200000,
+        cache_read_tokens: 0,
+        output_tokens: 0,
+      },
+    ]);
+    serverUsedPct = 10.3;
+    const cal20x = await resolveAntigravityAccountQuota(catalog, {
+      transcriptPath: tx20x,
+      allowNetwork: true,
+      forceRefresh: true,
+    });
+    assert.equal(cal20x.tier, "20x");
+    assert.equal(cal20x.weeklyQuotaUsd.neon, 2400);
+    assert.equal(cal20x.weeklyQuotaUsd.carbon, 800);
+
+    // Switching back to u_acct_5x immediately restores 5x from cache with 0 network calls
+    fs.writeFileSync(path.join(appDataDir, "credential-user-scope"), "u_acct_5x\n", "utf8");
+    const back5x = resolveAntigravityAccountQuotaSync(catalog, { transcriptPath: tx5x });
+    assert.equal(back5x.tier, "5x");
+    assert.equal(back5x.weeklyQuotaUsd.neon, 600);
+
+    // Switch back to u_acct_20x and test 2-window confirmation guard on in-place downgrade (20x -> 5x)
+    fs.writeFileSync(path.join(appDataDir, "credential-user-scope"), "u_acct_20x\n", "utf8");
+    // Reset transcript to isolate the downgrade delta cleanly, advance anchor via first spike
+    writeJsonl(tx20x, [
+      {
+        step_index: 3,
+        type: "PLANNER_RESPONSE",
+        source: "MODEL",
+        status: "DONE",
+        created_at: new Date(Date.now() + 5000).toISOString(),
+        model: "gemini-4-neon-high",
+        input_tokens: 1000000, // $3.00
+        cache_read_tokens: 0,
+        output_tokens: 0,
+      },
+    ]);
+    serverUsedPct = 10.8; // +0.50% for $3.00 => implied $600 (5x), first window sets pendingTier only!
+    const pendingRes = await resolveAntigravityAccountQuota(catalog, {
+      transcriptPath: tx20x,
+      allowNetwork: true,
+      forceRefresh: true,
+    });
+    assert.equal(pendingRes.tier, "20x", "single anomalous window must not flip calibrated tier immediately");
+
+    // Second independent window confirms 5x ($3.00 Neon, +0.50% => implied $600)
+    writeJsonl(tx20x, [
+      {
+        step_index: 4,
+        type: "PLANNER_RESPONSE",
+        source: "MODEL",
+        status: "DONE",
+        created_at: new Date(Date.now() + 8000).toISOString(),
+        model: "gemini-4-neon-high",
+        input_tokens: 1000000, // $3.00
+        cache_read_tokens: 0,
+        output_tokens: 0,
+      },
+    ]);
+    serverUsedPct = 11.3;
+    const flippedRes = await resolveAntigravityAccountQuota(catalog, {
+      transcriptPath: tx20x,
+      allowNetwork: true,
+      forceRefresh: true,
+    });
+    assert.equal(flippedRes.tier, "5x", "second consecutive window must confirm tier change to 5x");
+    assert.equal(flippedRes.weeklyQuotaUsd.neon, 600);
+    assert.equal(flippedRes.weeklyQuotaUsd.carbon, 200);
+
+    // Explicit config accountTiers and env AGENT_TRACE_AGY_TIER overrides always win
+    fs.writeFileSync(
+      path.join(stateDir, "config.json"),
+      JSON.stringify({ accountTiers: { u_acct_20x: "1x" } }),
+      "utf8"
+    );
+    resetPricingCache();
+    const cfgCat = loadPricingCatalog();
+    const cfgOverride = resolveAntigravityAccountQuotaSync(cfgCat, { transcriptPath: tx20x });
+    assert.equal(cfgOverride.tier, "1x");
+    assert.equal(cfgOverride.weeklyQuotaUsd.neon, 120);
+    assert.equal(cfgOverride.weeklyQuotaUsd.carbon, 40);
+
+    process.env.AGENT_TRACE_AGY_TIER = "20x";
+    resetPricingCache();
+    const envOverride = resolveAntigravityAccountQuotaSync(loadPricingCatalog(), { transcriptPath: tx20x });
+    assert.equal(envOverride.tier, "20x");
+    assert.equal(envOverride.weeklyQuotaUsd.neon, 2400);
+  } finally {
+    delete process.env.AGENT_TRACE_AGY_TIER;
+    delete process.env.AGENT_TRACE_AGY_DAEMON_DIR;
+    delete process.env.AGENT_TRACE_AGY_APP_DATA_DIR;
+    delete process.env.AGENT_TRACE_TOKENBAR_DIR;
+    resetPricingCache();
+    await new Promise((resolve) => server.close(resolve));
+    fs.rmSync(root, { recursive: true, force: true });
+  }
+}
+
 await testPricingAndFormat();
 await testAntigravityAdapter();
 await testAntigravityPendingAsyncSuppression();
+await testAntigravityAccountQuotaCalibration();
 await testCodexAdapter();
 await testClaudeAdapter();
 await testGeminiAndCursorAdapters();
