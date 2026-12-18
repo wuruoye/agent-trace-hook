@@ -1,5 +1,7 @@
 # agent-trace-hook
 
+> **说明**：本插件源码已迁入 [TokenBar](https://github.com/wuruoye/TokenBar) 仓库的 `Plugins/agent-trace-hook/` 作为唯一真源，并由 TokenBar（macOS / Windows）内置分发与设置页托管。本仓库保留作归档/镜像参考。
+
 零外部依赖的跨平台 Coding Agent 生命周期 Hook 插件，在对话流内以**零上下文 Token 占用**的方式实时展示每轮模型切换、缓存命中率、首字延迟（TTFT）、生成速度（TPS）、TokenBar 等效费用与周额度占比。
 
 支持平台：**Antigravity**（App / IDE）、**Codex**（App / CLI）、**Claude Code**（CLI / Desktop / IDE）、**Gemini CLI**、**Cursor**（macOS / Windows / Linux）。

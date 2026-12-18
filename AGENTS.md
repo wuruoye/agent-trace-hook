@@ -1,5 +1,7 @@
 # agent-trace-hook
 
+> **已迁入 TokenBar 为唯一真源**：请直接在 `~/Documents/github/TokenBar/Plugins/agent-trace-hook` 维护源码；TokenBar（macOS 与 Windows）内置分发并在设置页自动托管安装。本目录仅作历史归档 / 独立仓库镜像留存，不再直接修改功能代码。
+
 Zero-dependency cross-platform Coding Agent lifecycle hook plugin for per-turn model switches, cache hit rate, TTFT/TPS, TokenBar-equivalent cost, and per-account weekly quota ratio.
 
 - Entry points: `plugin.json` / `hooks.json` (Antigravity plugin), `bin/hook.mjs` (unified hook dispatcher), `bin/cli.mjs` (`install` / `uninstall` / `doctor` / `test`).
